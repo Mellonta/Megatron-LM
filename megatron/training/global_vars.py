@@ -687,6 +687,15 @@ def _set_telemetry(args, *, include_training: bool = True):
     """Initialise OTel telemetry handle following the wandb/tensorboard pattern."""
     cfg = get_run_config()
     global _GLOBAL_TELEMETRY_HANDLE
+    # An optional telemetry dependency must not block runs that do not use it.
+    # Match Lens's primary/fallback env precedence; CLI enablement takes priority.
+    enabled_env = (
+        os.environ.get('MEGATRON_OTEL_ENABLED', '').strip()
+        or os.environ.get('NEMO_LENS_ENABLED', '').strip()
+    ).lower()
+    if not cfg.logger.otel_enabled and enabled_env in ('', '0', 'false', 'no', 'off'):
+        _GLOBAL_TELEMETRY_HANDLE = None
+        return
     try:
         from nemo.lens import NemoLensConfig, setup_telemetry
     except ImportError:

@@ -49,6 +49,50 @@ logger = logging.getLogger(__name__)
 _HYBRIDEP_INT16_EXPERT_LIMIT = 1 << 15
 
 
+def _qb_valid_rows(
+    padding_mask: torch.Tensor, packed_seq_params: Optional[PackedSeqParams]
+) -> torch.Tensor:
+    """Reuse immutable padding metadata across layers of one packed microbatch.
+
+    Hold only the most recently used mask, keeping its storage alive. Tensor version
+    and view checks invalidate the entry after ordinary in-place mutations or when
+    MTP/layout conversion supplies a different mask. Unversioned inference tensors
+    and compiler tracing retain the uncached behavior.
+    """
+    if (
+        packed_seq_params is None
+        or torch.compiler.is_compiling()
+        or torch.is_inference(padding_mask)
+    ):
+        return (~padding_mask).nonzero(as_tuple=True)[0]
+
+    storage_owner = padding_mask
+    while storage_owner._base is not None:
+        storage_owner = storage_owner._base
+    key = (
+        id(storage_owner),
+        padding_mask.device,
+        padding_mask.data_ptr(),
+        tuple(padding_mask.shape),
+        tuple(padding_mask.stride()),
+        padding_mask._version,
+    )
+    cached = getattr(packed_seq_params, "_qb_padding_row_cache", None)
+    if cached is not None:
+        cached_key, cached_owner, cached_mask, valid_rows = cached
+        if (
+            cached_key == key
+            and cached_owner is storage_owner
+            and cached_mask._version == key[-1]
+            and cached_mask.data_ptr() == key[2]
+        ):
+            return valid_rows
+
+    valid_rows = (~padding_mask).nonzero(as_tuple=True)[0]
+    packed_seq_params._qb_padding_row_cache = (key, storage_owner, padding_mask, valid_rows)
+    return valid_rows
+
+
 @dataclass(frozen=True)
 class _AuxLossGroupConfig:
     """Process groups used by local aux losses and their metrics."""
@@ -460,6 +504,7 @@ class TopKRouter(Router):
         logits: torch.Tensor,
         dense_output: bool = False,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        padding_mask: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply quantile-balancing (QB) routing to the logits tensor.
 
@@ -473,11 +518,51 @@ class TopKRouter(Router):
             dense_output (bool): Return selected probabilities and expert IDs as
                 ``[num_tokens, topk]`` tensors.
             packed_seq_params: Context-parallel metadata for the current pack.
+            padding_mask (torch.Tensor, optional): True marks padding rows. Supported
+                by global-batch QB; padded rows do not enter its histogram or routes.
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]: Routing probabilities and either a boolean
             map or compact expert IDs, according to ``dense_output``.
         """
+        if padding_mask is not None:
+            # The exact micro-batch estimator gathers equal-sized rank buffers and
+            # needs a separate distributed mask implementation. Keep its guard.
+            assert self.qb_estimation_scope == "global_batch", (
+                "Micro-batch quantile balancing does not support padding masks yet."
+            )
+            padding_mask = padding_mask.reshape(-1)
+            assert padding_mask.dtype == torch.bool
+            assert padding_mask.numel() == logits.shape[0]
+            valid_rows = _qb_valid_rows(padding_mask, packed_seq_params)
+            valid_logits = logits.index_select(0, valid_rows)
+            if valid_logits.shape[0] == 0:
+                # Do not call a fused router with an empty input. Retain a zero
+                # autograd dependency, and leave the histogram untouched.
+                probs = logits.masked_fill(padding_mask[:, None], 0)
+                if dense_output:
+                    if self._compact_route_probs(dense_output):
+                        probs = probs[:, : self.topk].contiguous()
+                    routes = torch.full(
+                        (logits.shape[0], self.topk),
+                        -1,
+                        dtype=self._dense_route_indices_dtype() or torch.int64,
+                        device=logits.device,
+                    )
+                    return probs, routes
+                return probs, torch.zeros_like(logits, dtype=torch.bool)
+            valid_probs, valid_routes = self.quantile_balancing(
+                valid_logits, dense_output=dense_output, packed_seq_params=packed_seq_params
+            )
+            probs = valid_probs.new_zeros((logits.shape[0], valid_probs.shape[1]))
+            probs = probs.index_copy(0, valid_rows, valid_probs)
+            routes = valid_routes.new_full(
+                (logits.shape[0], valid_routes.shape[1]),
+                False if valid_routes.dtype == torch.bool else -1,
+            )
+            routes.index_copy_(0, valid_rows, valid_routes)
+            return probs, routes
+
         if self.qb_estimation_scope == "global_batch":
             # Activation checkpointing runs the original forward under no-grad and its
             # recompute under enable-grad, so this gate records each token exactly once.
@@ -1355,11 +1440,11 @@ class TopKRouter(Router):
         elif self.routing_type == "sinkhorn":
             probs, routing_map = self.sinkhorn_load_balancing(logits)
         elif self.routing_type == "quantile_balancing":
-            assert (
-                padding_mask is None
-            ), "Quantile balancing routing does not support padding masks yet."
             probs, routing_map = self.quantile_balancing(
-                logits, dense_output=dense_output, packed_seq_params=packed_seq_params
+                logits,
+                dense_output=dense_output,
+                padding_mask=padding_mask,
+                packed_seq_params=packed_seq_params,
             )
         else:
             # TE capability controls the implementation, not the requested output format.

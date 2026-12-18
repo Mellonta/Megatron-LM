@@ -1942,3 +1942,37 @@ class TestDSAKPool:
             )
             == 0
         )
+
+
+class TestSchedulerGlobalAccumulator:
+    """DCP's global stats survive replicated forwards and are consumed only once."""
+
+    def setup_method(self):
+        _reset_seqlen_accumulator()
+
+    def teardown_method(self):
+        _reset_seqlen_accumulator()
+
+    def test_global_seed_ignores_forward_updates_and_world_reduce(self, monkeypatch):
+        def unexpected_reduce(*args, **kwargs):
+            pytest.fail("already-global scheduler statistics must not be reduced again")
+
+        monkeypatch.setattr(torch.distributed, 'all_reduce', unexpected_reduce)
+        training_module.set_seqlen_stats_in_iteration(350, 52500)
+        # Unequal CP groups and multiple forwards would otherwise count these again.
+        for cu in ([0, 100, 150], [0, 200], [0, 200]):
+            update_seqlen_stats_from_cu_seqlens(torch.tensor(cu, dtype=torch.int32))
+        assert consume_seqlen_stats_in_iteration() == (350, 52500)
+        assert consume_seqlen_stats_in_iteration() == (None, None)
+
+    def test_global_seed_replaces_stale_local_stats(self):
+        update_seqlen_stats_from_cu_seqlens(torch.tensor([0, 99], dtype=torch.int32))
+        training_module.set_seqlen_stats_in_iteration(350, 52500)
+        assert consume_seqlen_stats_in_iteration() == (350, 52500)
+
+    def test_local_accumulation_resumes_after_global_consume(self, monkeypatch):
+        training_module.set_seqlen_stats_in_iteration(350, 52500)
+        assert consume_seqlen_stats_in_iteration() == (350, 52500)
+        monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: False)
+        update_seqlen_stats_from_cu_seqlens(torch.tensor([0, 100, 250], dtype=torch.int32))
+        assert consume_seqlen_stats_in_iteration() == (250, 32500)

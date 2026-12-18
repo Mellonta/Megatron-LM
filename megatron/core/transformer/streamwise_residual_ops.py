@@ -16,7 +16,9 @@ contract one stream at a time; FP64 inputs retain FP64 arithmetic for gradcheck.
 compared against to mask the tail, so specializing on it buys nothing and would
 force a separate JIT compile per token count. Dynamic-batching inference captures
 one CUDA graph per token bucket, and a compile that misses graph warmup would
-land inside stream capture.
+land inside stream capture. Backward also keeps ``NUM_PARTIALS`` dynamic: it
+scales with the token count and is used only as a buffer stride and tail bound.
+``BLOCK_PARTIALS`` still specializes the reduction to power-of-two buckets.
 """
 
 from __future__ import annotations
@@ -261,7 +263,7 @@ if HAVE_STREAMWISE_TRITON:
             OUT + offsets_batch[:, None] * STREAM_WIDTH + offsets_width[None, :], output, mask=mask
         )
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["NUM_PARTIALS"])
     def _streamwise_read_bwd_kernel(  # pragma: no cover
         X,  # noqa: ANN001
         GRAD_OUT,  # noqa: ANN001
@@ -272,7 +274,7 @@ if HAVE_STREAMWISE_TRITON:
         STREAM_WIDTH: tl.constexpr,
         NUM_STREAMS: tl.constexpr,
         NUM_WIDTH_BLOCKS: tl.constexpr,
-        NUM_PARTIALS: tl.constexpr,
+        NUM_PARTIALS,  # noqa: ANN001
         BLOCK_BATCH: tl.constexpr,
         BLOCK_WIDTH: tl.constexpr,
     ) -> None:
@@ -354,7 +356,7 @@ if HAVE_STREAMWISE_TRITON:
                 output += residual.to(tl.float32)
             tl.store(OUT + offset, output, mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["NUM_PARTIALS"])
     def _streamwise_write_bwd_kernel(  # pragma: no cover
         RESIDUAL,  # noqa: ANN001
         UPDATE,  # noqa: ANN001
@@ -370,7 +372,7 @@ if HAVE_STREAMWISE_TRITON:
         STREAM_WIDTH: tl.constexpr,
         NUM_STREAMS: tl.constexpr,
         NUM_WIDTH_BLOCKS: tl.constexpr,
-        NUM_PARTIALS: tl.constexpr,
+        NUM_PARTIALS,  # noqa: ANN001
         BLOCK_BATCH: tl.constexpr,
         BLOCK_WIDTH: tl.constexpr,
         HAS_RETENTION: tl.constexpr,
@@ -427,13 +429,13 @@ if HAVE_STREAMWISE_TRITON:
             mask=mask,
         )
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["NUM_PARTIALS"])
     def _reduce_streamwise_partials_kernel(  # pragma: no cover
         PARTIALS,  # noqa: ANN001
         SECOND_PARTIALS,  # noqa: ANN001
         GRAD_LOGITS,  # noqa: ANN001
         SECOND_GRAD_LOGITS,  # noqa: ANN001
-        NUM_PARTIALS: tl.constexpr,
+        NUM_PARTIALS,  # noqa: ANN001
         BLOCK_PARTIALS: tl.constexpr,
         HAS_SECOND: tl.constexpr,
     ) -> None:

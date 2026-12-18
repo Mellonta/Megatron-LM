@@ -199,16 +199,18 @@ def _unpack_batch(batch: List[Dict[str, torch.Tensor]]) -> List[Dict[str, torch.
     original_seq_lens = []
     padded_seq_lens = []
     for sample in batch:
-        for sub_sample in range(sample["cu_seqlens"].shape[0] - 1):
+        # GPT inter-document metadata pads cu_seqlens to sequence_length + 1.
+        # Read it once so repeated endpoints and slices use Python integers,
+        # avoiding a tensor operation (and, on CUDA, a sync) per boundary.
+        boundaries = sample["cu_seqlens"].tolist()
+        for start_idx, end_idx in zip(boundaries, boundaries[1:]):
             sub_sample_dict = {}
-            start_idx = sample["cu_seqlens"][sub_sample]
-            end_idx = sample["cu_seqlens"][sub_sample + 1]
-            if end_idx - start_idx == 0:
+            if end_idx == start_idx:
                 continue
             for key in ["tokens", "labels", "loss_mask", "position_ids"]:
                 sub_sample_dict[key] = sample[key][start_idx:end_idx]
             # Preserve the pre-packed sample's physical document layout when rerouting it.
-            seq_len = (end_idx - start_idx).item()
+            seq_len = end_idx - start_idx
             original_seq_lens.append(seq_len)
             padded_seq_lens.append(seq_len)
             batch_unpacked.append(sub_sample_dict)
@@ -784,6 +786,7 @@ def next_dynamic_cp_group_packing_aware(
     members = list(range(cp_size))
     group_members[group_id] = members
     group_size[group_id] = cp_size
+    groups_by_size = {cp_size: [group_id]}
     packing_sequence_len[group_id] = per_rank_length(seq_len, cp_size)
     per_gpu_cost = workload(seq_len, cp_size)
     for rank in members:
@@ -796,40 +799,38 @@ def next_dynamic_cp_group_packing_aware(
     for sample_id, seq_len in sample_seqlens[1:]:
         min_needed = cp_min_fn(seq_len)
         best = None
+        # Placements add nonnegative work, so the projected global maximum is
+        # max(current maximum, updated member maximum); other ranks need no rescan.
+        current_max = max(exec_times)
+        free_ranks = [
+            rank
+            for rank, assigned_group_id in enumerate(gpu_group_id)
+            if assigned_group_id is None
+        ]
 
         for cp_size in enabled_cp_sizes:
             if cp_size < min_needed or per_rank_length(seq_len, cp_size) > max_seq_len_per_rank:
                 continue
             per_gpu_cost = workload(seq_len, cp_size)
 
-            for group_id, size in list(group_size.items()):
-                if size != cp_size:
-                    continue
+            # Preserve creation order within each size without scanning other sizes.
+            for group_id in groups_by_size.get(cp_size, ()):
                 if (
                     packing_sequence_len.get(group_id, 0) + per_rank_length(seq_len, cp_size)
                     > max_seq_len_per_rank
                 ):
                     continue
                 members = group_members[group_id]
-                member_set = set(members)
                 projected_max = max(
-                    time + per_gpu_cost if rank in member_set else time
-                    for rank, time in enumerate(exec_times)
+                    current_max, max(exec_times[rank] + per_gpu_cost for rank in members)
                 )
                 if projected_max <= cap and (best is None or projected_max < best[0]):
                     best = (projected_max, cp_size, "add", group_id, None)
 
-            free_ranks = [
-                rank
-                for rank, assigned_group_id in enumerate(gpu_group_id)
-                if assigned_group_id is None
-            ]
             if len(free_ranks) >= cp_size:
                 chosen_members = sorted(free_ranks, key=lambda rank: exec_times[rank])[:cp_size]
-                chosen_set = set(chosen_members)
                 projected_max = max(
-                    time + per_gpu_cost if rank in chosen_set else time
-                    for rank, time in enumerate(exec_times)
+                    current_max, max(exec_times[rank] + per_gpu_cost for rank in chosen_members)
                 )
                 if projected_max <= cap and (best is None or projected_max < best[0]):
                     best = (projected_max, cp_size, "new", None, chosen_members)
@@ -852,6 +853,7 @@ def next_dynamic_cp_group_packing_aware(
             next_gid += 1
             group_members[group_id] = chosen_members
             group_size[group_id] = selected_cp_size
+            groups_by_size.setdefault(selected_cp_size, []).append(group_id)
             packing_sequence_len[group_id] = per_rank_length(seq_len, selected_cp_size)
             for rank in chosen_members:
                 gpu_group_id[rank] = group_id

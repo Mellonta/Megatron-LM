@@ -765,7 +765,8 @@ def update_seqlen_stats_from_cu_seqlens(cu_seqlens):
 def accumulate_seqlen_stats(stats):
     """Add a microbatch's real token count and sum of squared document lengths."""
     global _seqlen_stats_in_iteration, _seqlen_stats_active, _seqlen_stats_are_global
-    if not _seqlen_stats_recording_enabled:
+    # Packed training already seeded the global totals before CP replication.
+    if not _seqlen_stats_recording_enabled or _seqlen_stats_are_global:
         return
     # Pin the accumulator to the current CUDA device when available so the
     # eventual all-reduce can use NCCL even if a caller passed a CPU tensor
@@ -3681,6 +3682,7 @@ def training_log(
     embedding_min_norm_metrics: Dict[str, float] | None = None,
     moe_logging_metadata: tuple[list[str], int, int, int] | None = None,
     num_floating_point_operations_in_batch: float | None = None,
+    num_floating_point_operations_in_interval: float | None = None,
 ):
     """Log training information such as losses, timing, ....
 
@@ -3981,9 +3983,12 @@ def training_log(
                 total_real_tokens_in_batch=total_real_tokens_in_batch,
                 hybrid_models=_hybrid_model_chunks_for_runtime_metrics(model, cfg.model),
             )
-        throughput = num_floating_point_operations_in_batch / (
-            elapsed_time_per_iteration * 10**12 * llm_world_size
-        )
+        # Packed steps have different work. Sum FLOPs over the same interval as the timer.
+        if num_floating_point_operations_in_interval is None:
+            num_floating_point_operations_in_interval = (
+                total_iterations * num_floating_point_operations_in_batch
+            )
+        throughput = num_floating_point_operations_in_interval / (elapsed_time * 10**12 * llm_world_size)
 
         log_throughput = cfg.logger.log_throughput and math.isfinite(throughput)
         one_logger_utils.track_e2e_metrics(log_throughput, throughput if log_throughput else None)
@@ -4930,6 +4935,7 @@ def train(
             port=cfg.straggler.straggler_ctrlr_port,
         )
     num_floating_point_operations_since_last_log_event = 0.0
+    interval_flops = 0.0
 
     num_microbatches = get_num_microbatches()
     global_batch_size = get_current_global_batch_size()
@@ -5396,6 +5402,7 @@ def train(
             hybrid_models=hybrid_models,
         )
         num_floating_point_operations_since_last_log_event += num_floating_point_operations_in_batch
+        interval_flops += num_floating_point_operations_in_batch
         train_state.num_floating_point_operations_so_far += num_floating_point_operations_in_batch
 
         # OTel: super-span over the whole post-step REPORTING block (loss-scale
@@ -5474,7 +5481,10 @@ def train(
                     embedding_min_norm_metrics=embedding_min_norm_metrics,
                     moe_logging_metadata=moe_logging_metadata,
                     num_floating_point_operations_in_batch=num_floating_point_operations_in_batch,
+                    num_floating_point_operations_in_interval=interval_flops,
                 )
+                if iteration % cfg.logger.log_interval == 0:
+                    interval_flops = 0.0
             # OTel: close the iteration-report super-span (parents params_norm + log;
             # its own uninstrumented time is the loss_scale sync + FLOPs bookkeeping).
         finally:

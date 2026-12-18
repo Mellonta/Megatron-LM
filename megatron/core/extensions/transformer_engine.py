@@ -2734,6 +2734,15 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 "log_max_attention_logit."
             )
 
+        # Dynamic CP can later bind a larger group even when configured CP is one.
+        # Preserve the requested communication mode before that runtime binding.
+        if (
+            self.config.dynamic_context_parallel
+            and self.config.context_parallel_size == 1
+            and is_te_min_version("1.10.0")
+        ):
+            extra_kwargs["cp_comm_type"] = "p2p" if cp_comm_type is None else cp_comm_type
+
         # This check is important as CP config can be disabled while having a valid CP group
         # Example - Disabling CP for encoder while a valid CP group exists for decoder
         if self.config.context_parallel_size > 1:

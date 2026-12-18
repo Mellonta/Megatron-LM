@@ -51,7 +51,10 @@ from megatron.core.transformer.moe.moe_utils import (
     sort_chunks_by_idxs,
     unpermute,
 )
-from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
+from megatron.core.transformer.moe.shared_experts import (
+    SharedExpertMLP,
+    set_tensor_grad_fn_sequence_sr,
+)
 from megatron.core.transformer.moe.virtual_expert_load_balancer import VirtualExpertLoadBalancer
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -1339,6 +1342,12 @@ class _HybridEPManager(_DispatchManager):
             and self._original_num_tokens is not None
             and hidden_states.shape[0] > self._original_num_tokens
         ):
+            # ShortcutMoE prioritizes combine backward ahead of the shared experts.
+            # Trimming adds a SliceBackward node, so marking only the returned tensor
+            # would leave the underlying communication at its original priority on
+            # shorter ranks. Preserve the same ordering as unpadded ranks.
+            if self.config.moe_shortcut_connection:
+                set_tensor_grad_fn_sequence_sr(hidden_states, torch.iinfo(torch.int).max)
             hidden_states = hidden_states[: self._original_num_tokens]
         # Release the used handle/num_permuted_tokens which could change in each iteration.
         # For drop_and_pad mode, we don't need to reset the num_permuted_tokens and
